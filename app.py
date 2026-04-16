@@ -219,40 +219,28 @@ HTML = r"""<!DOCTYPE html>
             background: linear-gradient(90deg, transparent, var(--border-light), transparent);
         }
         .chart-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
-        .chart-subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 32px; }
-        .chart-bars { display: flex; align-items: flex-end; gap: 6px; height: 240px; padding-bottom: 28px; position: relative; }
-        .chart-bars::after {
-            content: ''; position: absolute; bottom: 27px; left: 0; right: 0;
-            height: 1px; background: var(--border);
+        .chart-subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 24px; }
+        .chart-canvas-wrap { position: relative; width: 100%; }
+        #chartCanvas { width: 100%; display: block; border-radius: 8px; cursor: crosshair; }
+        .chart-tooltip {
+            position: absolute; pointer-events: none; opacity: 0;
+            background: rgba(20,20,22,0.95); border: 1px solid var(--border-light);
+            border-radius: 10px; padding: 12px 16px; font-size: 13px;
+            backdrop-filter: blur(12px); transition: opacity 0.2s;
+            z-index: 20; min-width: 140px;
         }
-        .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative; }
-        .bar {
-            width: 100%; border-radius: 6px 6px 2px 2px; min-height: 4px;
-            transition: all 0.5s cubic-bezier(.16,1,.3,1); cursor: pointer;
-            position: relative;
+        .chart-tooltip.show { opacity: 1; }
+        .chart-tooltip .tt-uid { font-weight: 700; font-size: 14px; margin-bottom: 4px; }
+        .chart-tooltip .tt-val { color: var(--text-sec); }
+        .chart-tooltip .tt-flag { color: var(--danger); font-weight: 600; font-size: 12px; margin-top: 4px; }
+        .chart-legend {
+            display: flex; gap: 24px; margin-top: 16px; justify-content: center;
         }
-        .bar.normal { background: linear-gradient(180deg, #3f3f46, #27272a); }
-        .bar.flagged { background: linear-gradient(180deg, var(--danger), #991b1b); box-shadow: 0 0 20px rgba(239,68,68,0.15); }
-        .bar:hover { filter: brightness(1.3); transform: scaleY(1.05); transform-origin: bottom; }
-        .bar-label {
-            font-size: 9px; color: var(--text-muted); writing-mode: vertical-rl;
-            text-orientation: mixed; transform: rotate(180deg); letter-spacing: 0.5px;
-        }
-        .bar-tooltip {
-            position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%) translateY(-8px);
-            background: var(--bg-card); border: 1px solid var(--border-light); border-radius: 8px;
-            padding: 8px 12px; font-size: 12px; white-space: nowrap; opacity: 0;
-            pointer-events: none; transition: all 0.3s; z-index: 10;
-        }
-        .bar:hover .bar-tooltip { opacity: 1; transform: translateX(-50%) translateY(-14px); }
-        .threshold-line {
-            position: absolute; left: 0; right: 0;
-            border-top: 2px dashed var(--danger); z-index: 5;
-        }
-        .threshold-tag {
-            position: absolute; right: 0; top: -20px;
-            font-size: 10px; color: var(--danger); font-weight: 600; letter-spacing: 1px;
-        }
+        .chart-legend-item { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
+        .chart-legend-dot { width: 10px; height: 10px; border-radius: 3px; }
+        .chart-legend-dot.normal { background: #3f3f46; }
+        .chart-legend-dot.flagged { background: var(--danger); }
+        .chart-legend-dot.threshold { width: 20px; height: 2px; border-radius: 0; border-top: 2px dashed var(--danger); background: none; }
 
         /* ═══════ Radar + Flagging ═══════ */
         .flagging-section { padding: 100px 0; border-top: 1px solid var(--border); }
@@ -519,8 +507,18 @@ HTML = r"""<!DOCTYPE html>
             <div class="chart-wrap">
                 <div class="chart-title">Network Consumption (GB)</div>
                 <div class="chart-subtitle">{{ NUM_USERS }} users &bull; {{ NUM_DAYS }}-day period &bull; threshold at {{ threshold }} GB</div>
-                <div class="chart-bars" id="chartBars">
-                    <!-- JS fills this -->
+                <div class="chart-canvas-wrap">
+                    <canvas id="chartCanvas" height="380"></canvas>
+                    <div class="chart-tooltip" id="chartTooltip">
+                        <div class="tt-uid"></div>
+                        <div class="tt-val"></div>
+                        <div class="tt-flag"></div>
+                    </div>
+                </div>
+                <div class="chart-legend">
+                    <div class="chart-legend-item"><div class="chart-legend-dot normal"></div> Normal user</div>
+                    <div class="chart-legend-item"><div class="chart-legend-dot flagged"></div> Flagged user</div>
+                    <div class="chart-legend-item"><div class="chart-legend-dot threshold"></div> &mu;+3&sigma; threshold</div>
                 </div>
             </div>
         </div>
@@ -822,43 +820,183 @@ HTML = r"""<!DOCTYPE html>
     }, { threshold: 0.3 });
     document.querySelectorAll('.counter').forEach(el => ctrObs.observe(el));
 
-    // ─── Interactive Bar Chart ───
+    // ─── Interactive Canvas Bar Chart ───
     (function buildChart() {
-        const container = document.getElementById('chartBars');
-        const maxVal = Math.max(...CHART_DATA.map(d => d.total), THRESHOLD);
-        // threshold line
-        const tPct = (THRESHOLD / maxVal) * 100;
-        const tLine = document.createElement('div');
-        tLine.className = 'threshold-line';
-        tLine.style.bottom = tPct + '%';
-        tLine.innerHTML = '<div class="threshold-tag">&mu;+3&sigma; = ' + THRESHOLD.toFixed(1) + ' GB</div>';
-        container.appendChild(tLine);
+        const canvas = document.getElementById('chartCanvas');
+        const ctx = canvas.getContext('2d');
+        const tooltip = document.getElementById('chartTooltip');
+        const wrap = canvas.parentElement;
+        const dpr = window.devicePixelRatio || 1;
 
-        CHART_DATA.forEach((d, i) => {
-            const col = document.createElement('div');
-            col.className = 'bar-col';
-            const hPct = (d.total / maxVal) * 100;
-            const isFlagged = d.total > THRESHOLD;
-            col.innerHTML = `
-                <div class="bar ${isFlagged ? 'flagged' : 'normal'}" style="height:0%" data-h="${hPct}">
-                    <div class="bar-tooltip"><strong>${d.uid}</strong><br>${d.total} GB${isFlagged ? '<br><span style="color:var(--danger)">FLAGGED</span>' : ''}</div>
-                </div>
-                <div class="bar-label">${d.uid.replace('USR-','')}</div>
-            `;
-            container.appendChild(col);
+        function resizeCanvas() {
+            const rect = wrap.getBoundingClientRect();
+            canvas.width = rect.width * dpr;
+            canvas.height = 380 * dpr;
+            canvas.style.height = '380px';
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        resizeCanvas();
+        window.addEventListener('resize', () => { resizeCanvas(); drawChart(animProgress); });
+
+        const W = () => canvas.width / dpr;
+        const H = () => 380;
+        const PAD = { top: 30, right: 20, bottom: 50, left: 60 };
+        const maxVal = Math.max(...CHART_DATA.map(d => d.total)) * 1.12;
+        let hoverIdx = -1;
+        let animProgress = 0;
+        let animDone = false;
+
+        function drawChart(progress) {
+            const w = W(), h = H();
+            ctx.clearRect(0, 0, w, h);
+            const plotW = w - PAD.left - PAD.right;
+            const plotH = h - PAD.top - PAD.bottom;
+            const barW = (plotW / CHART_DATA.length) * 0.65;
+            const gap = plotW / CHART_DATA.length;
+
+            // Y-axis grid lines
+            ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+            ctx.font = '11px Inter, sans-serif';
+            const steps = 5;
+            for (let i = 0; i <= steps; i++) {
+                const val = (maxVal / steps) * i;
+                const y = PAD.top + plotH - (plotH * (val / maxVal));
+                ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+                ctx.lineWidth = 1;
+                ctx.beginPath(); ctx.moveTo(PAD.left, y); ctx.lineTo(w - PAD.right, y); ctx.stroke();
+                ctx.fillStyle = '#71717a'; ctx.fillText(Math.round(val) + '', PAD.left - 10, y);
+            }
+
+            // Threshold line
+            const threshY = PAD.top + plotH - (plotH * (THRESHOLD / maxVal));
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(PAD.left, threshY); ctx.lineTo(w - PAD.right, threshY); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#ef4444'; ctx.font = 'bold 10px Inter, sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText('\u03BC+3\u03C3 = ' + THRESHOLD.toFixed(0) + ' GB', w - PAD.right - 130, threshY - 8);
+
+            // Bars
+            CHART_DATA.forEach((d, i) => {
+                const x = PAD.left + (i * gap) + (gap - barW) / 2;
+                const barH = (d.total / maxVal) * plotH * Math.min(progress, 1);
+                const y = PAD.top + plotH - barH;
+                const isFlagged = d.total > THRESHOLD;
+                const isHover = (i === hoverIdx);
+
+                // Bar shadow on hover
+                if (isHover) {
+                    ctx.shadowColor = isFlagged ? 'rgba(239,68,68,0.4)' : 'rgba(255,255,255,0.15)';
+                    ctx.shadowBlur = 20; ctx.shadowOffsetY = 4;
+                }
+
+                // Bar gradient
+                const grad = ctx.createLinearGradient(x, y, x, PAD.top + plotH);
+                if (isFlagged) {
+                    grad.addColorStop(0, isHover ? '#f87171' : '#ef4444');
+                    grad.addColorStop(1, isHover ? '#b91c1c' : '#7f1d1d');
+                } else {
+                    grad.addColorStop(0, isHover ? '#52525b' : '#3f3f46');
+                    grad.addColorStop(1, isHover ? '#3f3f46' : '#27272a');
+                }
+                ctx.fillStyle = grad;
+
+                // Rounded rect
+                const r = 4;
+                ctx.beginPath();
+                ctx.moveTo(x + r, y); ctx.lineTo(x + barW - r, y);
+                ctx.quadraticCurveTo(x + barW, y, x + barW, y + r);
+                ctx.lineTo(x + barW, PAD.top + plotH); ctx.lineTo(x, PAD.top + plotH);
+                ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
+                ctx.fill();
+                ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+
+                // Hover glow line at top
+                if (isHover && progress >= 1) {
+                    ctx.fillStyle = isFlagged ? 'rgba(239,68,68,0.7)' : 'rgba(255,255,255,0.3)';
+                    ctx.fillRect(x, y, barW, 2);
+                }
+
+                // X labels
+                ctx.fillStyle = isHover ? '#fafafa' : '#71717a';
+                ctx.font = (isHover ? 'bold ' : '') + '10px Inter, sans-serif';
+                ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+                ctx.fillText(d.uid.replace('USR-', ''), x + barW / 2, PAD.top + plotH + 8);
+
+                // Value on top when hovered
+                if (isHover && progress >= 1) {
+                    ctx.fillStyle = '#fafafa'; ctx.font = 'bold 12px Inter, sans-serif';
+                    ctx.textBaseline = 'bottom';
+                    ctx.fillText(d.total.toFixed(0) + ' GB', x + barW / 2, y - 6);
+                }
+            });
+        }
+
+        // Hover detection
+        canvas.addEventListener('mousemove', function(e) {
+            const rect = canvas.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const my = e.clientY - rect.top;
+            const w = W();
+            const plotW = w - PAD.left - PAD.right;
+            const gap = plotW / CHART_DATA.length;
+            const barW = gap * 0.65;
+            let found = -1;
+
+            CHART_DATA.forEach((d, i) => {
+                const x = PAD.left + (i * gap) + (gap - barW) / 2;
+                const barH = (d.total / maxVal) * (H() - PAD.top - PAD.bottom);
+                const y = PAD.top + (H() - PAD.top - PAD.bottom) - barH;
+                if (mx >= x && mx <= x + barW && my >= y && my <= PAD.top + H() - PAD.top - PAD.bottom) {
+                    found = i;
+                }
+            });
+            hoverIdx = found;
+            canvas.style.cursor = found >= 0 ? 'pointer' : 'crosshair';
+            drawChart(animProgress);
+
+            // Tooltip
+            if (found >= 0) {
+                const d = CHART_DATA[found];
+                tooltip.querySelector('.tt-uid').textContent = d.uid;
+                tooltip.querySelector('.tt-val').textContent = d.total.toFixed(2) + ' GB consumed';
+                tooltip.querySelector('.tt-flag').textContent = d.total > THRESHOLD ? '⚠ POWER USER — FLAGGED' : '✓ Within normal range';
+                tooltip.querySelector('.tt-flag').style.color = d.total > THRESHOLD ? '#ef4444' : '#22c55e';
+                tooltip.classList.add('show');
+                const gap2 = plotW / CHART_DATA.length;
+                const bw2 = gap2 * 0.65;
+                let tx = PAD.left + (found * gap2) + (gap2 - bw2) / 2 + bw2 / 2 - 70;
+                tx = Math.max(5, Math.min(tx, rect.width - 170));
+                const barH2 = (d.total / maxVal) * (H() - PAD.top - PAD.bottom);
+                const ty = PAD.top + (H() - PAD.top - PAD.bottom) - barH2 - 75;
+                tooltip.style.left = tx + 'px'; tooltip.style.top = Math.max(5, ty) + 'px';
+            } else {
+                tooltip.classList.remove('show');
+            }
+        });
+        canvas.addEventListener('mouseleave', () => {
+            hoverIdx = -1; tooltip.classList.remove('show'); drawChart(animProgress);
         });
 
-        // animate bars on scroll
+        // Animate on scroll
         const chartObs = new IntersectionObserver(entries => {
             entries.forEach(e => {
-                if (!e.isIntersecting) return;
-                document.querySelectorAll('.bar').forEach((bar, i) => {
-                    setTimeout(() => { bar.style.height = bar.dataset.h + '%'; }, i * 40);
-                });
+                if (!e.isIntersecting || animDone) return;
+                animDone = true;
+                const dur = 1200, start = performance.now();
+                (function tick(now) {
+                    animProgress = Math.min((now - start) / dur, 1);
+                    animProgress = 1 - Math.pow(1 - animProgress, 3); // ease-out cubic
+                    drawChart(animProgress);
+                    if (animProgress < 1) requestAnimationFrame(tick);
+                    else { animProgress = 1; drawChart(1); }
+                })(start);
                 chartObs.unobserve(e.target);
             });
-        }, { threshold: 0.2 });
-        chartObs.observe(container);
+        }, { threshold: 0.05 });
+        chartObs.observe(canvas);
+        drawChart(0);
     })();
 
     // ─── Table Row Cascade on Scroll ───
